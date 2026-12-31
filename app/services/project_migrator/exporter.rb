@@ -60,6 +60,12 @@ module ProjectMigrator
         'root_project_identifier' => @root_project.identifier,
         'include_subprojects' => @include_subprojects ? true : false,
         'include_wiki_docs' => @include_wiki_docs ? true : false,
+        # Lightweight index of every source project. It lets the importer map
+        # journal references (for example project_id changes) that point to a
+        # project outside the exported subtree, without exporting its data.
+        'project_index' => Project.order(:id).pluck(:id, :identifier, :name).map do |id, identifier, name|
+          { 'id' => id, 'identifier' => identifier, 'name' => name }
+        end,
         'projects' => serialize_projects,
         'users' => @users.values,
         'groups' => @groups.values,
@@ -69,6 +75,7 @@ module ProjectMigrator
         'enumerations' => @enumerations.values,
         'custom_fields' => @custom_fields.values,
         'workflows' => @workflows,
+        'settings' => export_settings,
         'members' => @members,
         'issue_categories' => @categories,
         'versions' => @versions,
@@ -130,11 +137,13 @@ module ProjectMigrator
         Member.where(project_id: project.id).order(:id).each do |member|
           principal = member.principal
           add_principal(principal)
+          direct_roles = member.member_roles.select { |mr| mr.inherited_from.nil? }.map { |mr| mr.role&.name }.compact.uniq
           @members << {
             'project' => project.identifier,
             'principal' => principal_ref(principal),
             'principal_type' => principal.is_a?(Group) ? 'Group' : 'User',
-            'roles' => member.member_roles.select { |mr| mr.inherited_from.nil? }.map { |mr| mr.role&.name }.compact.uniq,
+            'roles' => direct_roles,
+            'direct_roles' => direct_roles,
             'all_roles' => member.roles.map(&:name).uniq,
             'created_on' => time_str(member.created_on),
             'mail_notification' => member.mail_notification
@@ -240,6 +249,8 @@ module ProjectMigrator
         'category' => issue.category&.name,
         'fixed_version' => issue.fixed_version&.name,
         'parent_id' => issue.parent_id,
+        'lft' => issue.lft,
+        'rgt' => issue.rgt,
         'start_date' => issue.start_date&.iso8601,
         'due_date' => issue.due_date&.iso8601,
         'done_ratio' => issue.done_ratio,
@@ -418,26 +429,29 @@ module ProjectMigrator
     end
 
     def serialize_queries!
-      @projects.each do |project|
-        project.queries.includes(:user, :roles).order(:id).each do |query|
-          add_principal(query.user)
-          query.roles.each { |role| @roles[role.id] = role_data(role) }
-          @queries << {
-            'id' => query.id,
-            'project' => project.identifier,
-            'name' => query.name,
-            'type' => query.class.name,
-            'user' => principal_ref(query.user),
-            'visibility' => query.visibility,
-            'description' => query.description,
-            'filters' => json_safe(query.filters),
-            'column_names' => json_safe(query.column_names),
-            'sort_criteria' => json_safe(query.sort_criteria),
-            'group_by' => query.group_by,
-            'options' => json_safe(query.options),
-            'roles' => query.roles.map(&:name)
-          }
-        end
+      # Export both project-scoped queries and global queries (project_id is
+      # nil). The global queries include user-saved queries such as "项目目标"
+      # and the built-in global queries shown in the custom-query sidebar.
+      scope = Query.where('queries.project_id IS NULL OR queries.project_id IN (?)', @project_ids)
+      scope.includes(:project, :user, :roles).order(:id).each do |query|
+        add_principal(query.user)
+        query.roles.each { |role| @roles[role.id] = role_data(role) }
+        @queries << {
+          'id' => query.id,
+          'project' => query.project&.identifier,
+          'name' => query.name,
+          'type' => query.class.name,
+          'user_id' => query.user_id,
+          'user' => principal_ref(query.user),
+          'visibility' => query.visibility,
+          'description' => query.description,
+          'filters' => json_safe(query.filters),
+          'column_names' => json_safe(query.column_names),
+          'sort_criteria' => json_safe(query.sort_criteria),
+          'group_by' => query.group_by,
+          'options' => json_safe(query.options),
+          'roles' => query.roles.map(&:name)
+        }
       end
     end
 
@@ -459,6 +473,27 @@ module ProjectMigrator
       end
     end
 
+    def export_settings
+      role = nil
+      if Setting.new_project_user_role_id.present?
+        role = Role.find_by(id: Setting.new_project_user_role_id.to_i)
+      end
+      data = {
+        'default_language' => Setting.default_language,
+        'new_project_user_role_id' => Setting.new_project_user_role_id.to_s,
+        'new_project_user_role' => role&.name
+      }
+      ProjectMigrator::MIGRATABLE_SETTING_KEYS.each do |name|
+        begin
+          data[name] = json_safe(Setting[name])
+        rescue StandardError
+          # A setting introduced/removed between Redmine versions must not
+          # break the whole export.
+        end
+      end
+      data
+    end
+
     def serialize_config!
       @roles = Role.order(:builtin, :position, :id).each_with_object({}) { |role, h| h[role.id] = role_data(role) }
 
@@ -473,16 +508,22 @@ module ProjectMigrator
         }
       end
 
+      # Export every tracker and custom field definition, not only the ones
+      # referenced by the selected projects. A project migration package must
+      # also carry unused global configuration (e.g. roles/trackers that only
+      # participate in workflows) so the target ends up with the same setup.
+      Tracker.order(:position, :id).each do |tracker|
+        @trackers[tracker.id] = tracker_data(tracker)
+        add_status(tracker.default_status) if tracker.default_status
+      end
+
+      CustomField.order(:id).each { |cf| add_custom_field(cf) }
+
       @trackers.each_key do |id|
         tracker = Tracker.find_by(id: id)
         next unless tracker
 
         @trackers[id] = tracker_data(tracker)
-      end
-      @trackers.each_value do |tracker_data|
-        if tracker_data['default_status_id']
-          # Already represented by name; this block is intentionally left generic.
-        end
       end
 
       # Export all global enumerations of the standard types plus project-local
@@ -611,7 +652,7 @@ module ProjectMigrator
         'mail_notification' => user.mail_notification,
         'created_on' => time_str(user.created_on),
         'updated_on' => time_str(user.updated_on),
-        'custom_values' => custom_values_for(user)
+        'custom_values' => persisted_custom_values_for(user)
       }
     end
 
@@ -642,7 +683,7 @@ module ProjectMigrator
         'type' => cf.class.name,
         'name' => cf.name,
         'field_format' => cf.field_format,
-        'possible_values' => Array(cf.possible_values),
+        'possible_values' => cf.respond_to?(:read_attribute) ? cf.read_attribute(:possible_values) : cf.possible_values,
         'regexp' => cf.regexp,
         'min_length' => cf.min_length,
         'max_length' => cf.max_length,
@@ -678,6 +719,26 @@ module ProjectMigrator
         next if custom_value.value.blank?
 
         add_custom_field(custom_value.custom_field)
+      end
+    end
+
+    # Export existing custom_values rows verbatim, including explicitly saved
+    # empty values. custom_field_values only returns synthesized values and
+    # drops blank persisted rows, which makes a migrated user look different
+    # from the source database even though the UI renders the same form.
+    def persisted_custom_values_for(record)
+      return [] unless record.respond_to?(:custom_values)
+
+      record.custom_values.includes(:custom_field).order(:id).filter_map do |custom_value|
+        cf = custom_value.custom_field
+        next if cf.nil?
+
+        add_custom_field(cf)
+        {
+          'field' => cf.name,
+          'type' => cf.class.name,
+          'value' => json_safe(custom_value.value.to_s)
+        }
       end
     end
 

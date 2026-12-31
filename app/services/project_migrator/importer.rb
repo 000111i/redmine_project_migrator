@@ -11,12 +11,14 @@ require 'fileutils'
 module ProjectMigrator
   class Importer
     def initialize(archive_path:, identifier_conflict: 'rename', create_missing_users: true,
-                   create_missing_config: true, rewrite_issue_refs: false)
+                   create_missing_config: true, rewrite_issue_refs: false,
+                   preserve_issue_ids: true)
       @archive_path = archive_path
       @identifier_conflict = identifier_conflict.to_s == 'fail' ? 'fail' : 'rename'
       @create_missing_users = truthy?(create_missing_users)
       @create_missing_config = truthy?(create_missing_config)
       @rewrite_issue_refs = truthy?(rewrite_issue_refs)
+      @preserve_issue_ids = truthy?(preserve_issue_ids)
 
       @stats = Hash.new(0)
       @created_files = []
@@ -26,6 +28,7 @@ module ProjectMigrator
       @project_by_identifier = {}
       @project_by_source_id = {}
       @project_by_source_identifier = {}
+      @source_project_index = {}
       @user_by_source_id = {}
       @user_by_login = {}
       @group_by_source_id = {}
@@ -54,6 +57,7 @@ module ProjectMigrator
       @query_by_source_id = {}
       @query_by_key = {}
       @pending_journals = []
+      @issue_tree_sort_keys = {}
       @created_users = []
       @created_reference = Hash.new { |h, k| h[k] = [] }
       @cf_project_links = Hash.new { |h, k| h[k] = [] }
@@ -329,10 +333,12 @@ module ProjectMigrator
     # ---------- import pipeline ----------
 
     def import_all!
+      build_source_project_index!
       import_statuses!
       import_trackers!
       import_enumerations!
       import_roles!
+      import_settings!
       import_workflows!
       import_custom_fields!
       import_users_and_groups!
@@ -351,7 +357,44 @@ module ProjectMigrator
       import_queries!
       import_attachments!
       finalize_project_defaults!
+      normalize_unresolved_journal_project_refs!
       @stats['projects'] = @imported_projects.size
+    end
+
+    def build_source_project_index!
+      @source_project_index = list('project_index').each_with_object({}) do |raw, map|
+        next unless raw.is_a?(Hash)
+
+        id = raw['id'].to_s
+        identifier = raw['identifier'].to_s
+        next if id.blank? || identifier.blank?
+
+        map[id] = identifier
+      end
+    end
+
+    # Journal details may point at a source project outside the exported
+    # subtree (for example an issue that was moved from another project).
+    # If that project is migrated later, rewrite the still-unresolved source
+    # id once its target project exists. Skip when the numeric id already
+    # belongs to a target project to avoid clobbering a valid reference.
+    def normalize_unresolved_journal_project_refs!
+      return unless defined?(JournalDetail)
+
+      @project_by_source_id.each do |source_id, target_project|
+        next unless source_id.to_s.match?(/\A\d+\z/)
+        next if source_id.to_s == target_project.id.to_s
+        next if Project.where(id: source_id.to_i).exists?
+
+        JournalDetail.where(prop_key: 'project_id')
+                     .where('old_value = :sid OR value = :sid', sid: source_id.to_s)
+                     .find_each do |detail|
+          updates = {}
+          updates[:old_value] = target_project.id.to_s if detail.old_value == source_id.to_s
+          updates[:value] = target_project.id.to_s if detail.value == source_id.to_s
+          detail.update_columns(updates) if updates.any?
+        end
+      end
     end
 
     def import_statuses!
@@ -387,21 +430,26 @@ module ProjectMigrator
         name = hget(raw, 'name')
         next if name.blank?
 
+        default_status = resolve_status(hget(raw, 'default_status', 'default_status_name'))
+        attrs = {
+          position: raw['position'].to_i,
+          is_in_roadmap: bool_attr(raw, 'is_in_roadmap', true),
+          fields_bits: raw['fields_bits'].to_i,
+          default_status: default_status,
+          description: raw['description'],
+          private_by_default: bool_attr(raw, 'private_by_default', false)
+        }
         tracker = Tracker.find_by(name: name)
         if tracker.nil? && @create_missing_config
-          default_status = resolve_status(hget(raw, 'default_status', 'default_status_name'))
-          tracker = Tracker.new(
-            name: name,
-            position: raw['position'].to_i,
-            is_in_roadmap: bool_attr(raw, 'is_in_roadmap', true),
-            fields_bits: raw['fields_bits'].to_i,
-            default_status: default_status,
-            description: raw['description'],
-            private_by_default: bool_attr(raw, 'private_by_default', false)
-          )
+          tracker = Tracker.new(attrs.merge(name: name))
           tracker.save!
           @stats['trackers_created'] += 1
-            @created_reference['trackers'] << tracker.name
+          @created_reference['trackers'] << tracker.name
+        elsif tracker && @create_missing_config
+          # Existing trackers must also follow the source setup (position,
+          # description, default status, flags), not just be created once.
+          tracker.assign_attributes(attrs)
+          tracker.save! if tracker.changed?
         end
         next unless tracker
 
@@ -477,23 +525,33 @@ module ProjectMigrator
         role = Role.find_by(name: name)
         role ||= Role.where(builtin: builtin).first if builtin.positive?
 
+        attrs = {
+          position: raw['position'].to_i,
+          assignable: bool_attr(raw, 'assignable', false),
+          permissions: Array(raw['permissions']).map(&:to_sym),
+          issues_visibility: raw['issues_visibility'].presence || 'default',
+          users_visibility: raw['users_visibility'].presence || 'members_of_visible_projects',
+          time_entries_visibility: raw['time_entries_visibility'].presence || 'all',
+          all_roles_managed: bool_attr(raw, 'all_roles_managed', true)
+        }
+        attrs[:settings] = raw['settings'] if raw.key?('settings')
+
         if role.nil? && @create_missing_config
-          attrs = {
-            name: name,
-            position: raw['position'].to_i,
-            assignable: bool_attr(raw, 'assignable', false),
-            builtin: builtin,
-            permissions: Array(raw['permissions']).map(&:to_sym),
-            issues_visibility: raw['issues_visibility'].presence || 'default',
-            users_visibility: raw['users_visibility'].presence || 'members_of_visible_projects',
-            time_entries_visibility: raw['time_entries_visibility'].presence || 'all',
-            all_roles_managed: bool_attr(raw, 'all_roles_managed', true)
-          }
-          attrs[:settings] = raw['settings'] if raw.key?('settings')
-          role = Role.new(attrs)
+          role = Role.new(attrs.merge(name: name, builtin: builtin))
           role.save!
           @stats['roles_created'] += 1
           @created_reference['roles'] << role.name
+        elsif role && @create_missing_config
+          # Built-in roles (Non member / Anonymous) and roles that already
+          # existed on the target need their permissions synchronised too.
+          before = role.attributes.slice('permissions', 'issues_visibility', 'users_visibility',
+                                         'time_entries_visibility', 'all_roles_managed', 'position',
+                                         'assignable', 'settings')
+          role.assign_attributes(attrs)
+          if role.changed?
+            role.save!
+            @stats['roles_updated'] += 1
+          end
         end
         next unless role
 
@@ -502,7 +560,59 @@ module ProjectMigrator
       end
     end
 
+    def import_settings!
+      settings = @data['settings']
+      return unless settings.is_a?(Hash) && @create_missing_config
+
+      if settings['default_language'].present? &&
+         Setting.default_language.to_s != settings['default_language'].to_s
+        Setting.default_language = settings['default_language'].to_s
+        @stats['settings_updated'] += 1
+      end
+
+      role = nil
+      if settings['new_project_user_role'].present?
+        role = resolve_role(settings['new_project_user_role'])
+      end
+      if role.nil? && settings['new_project_user_role_id'].present?
+        role = Role.find_by(id: settings['new_project_user_role_id'].to_i)
+      end
+      if role && Setting.new_project_user_role_id.to_s != role.id.to_s
+        Setting.new_project_user_role_id = role.id.to_s
+        @stats['settings_updated'] += 1
+      end
+
+      ProjectMigrator::MIGRATABLE_SETTING_KEYS.each do |name|
+        next unless settings.key?(name)
+
+        value = settings[name]
+        value = value.deep_symbolize_keys if value.is_a?(Hash)
+        current = begin
+          Setting[name]
+        rescue StandardError
+          nil
+        end
+        next if current == value
+
+        begin
+          Setting[name] = value
+          @stats['settings_updated'] += 1
+        rescue StandardError => e
+          raise ProjectMigrator::Error, "导入设置 #{name} 失败：#{e.message}"
+        end
+      end
+    end
+
     def import_workflows!
+      # The package contains every workflow rule of the source roles/trackers.
+      # Rebuild these combinations so stale target rules are not left behind.
+      package_tracker_ids = list('trackers').filter_map { |raw| resolve_tracker(raw)&.id }.uniq
+      package_role_ids = list('roles').filter_map { |raw| resolve_role(raw)&.id }.uniq
+      if package_tracker_ids.any? && package_role_ids.any?
+        WorkflowTransition.where(tracker_id: package_tracker_ids, role_id: package_role_ids).delete_all
+        WorkflowPermission.where(tracker_id: package_tracker_ids, role_id: package_role_ids).delete_all
+      end
+
       list('workflows').each do |raw|
         next unless raw.is_a?(Hash)
 
@@ -510,27 +620,33 @@ module ProjectMigrator
         role = resolve_role(raw['role'])
         old_status = resolve_status(raw['old_status'])
         new_status = resolve_status(raw['new_status'])
-        next unless tracker && role && old_status && new_status
 
-        attrs = {
-          tracker_id: tracker.id,
-          role_id: role.id,
-          old_status_id: old_status.id,
-          new_status_id: new_status.id
-        }
         if raw['type'].to_s == 'WorkflowPermission'
           field_name = raw['field_name'].to_s
-          next if field_name.blank?
+          next if tracker.nil? || role.nil? || old_status.nil? || field_name.blank?
 
-          rule = (raw['rule'].presence || 'readonly').to_s
-          permission = WorkflowPermission.find_or_initialize_by(attrs.merge(field_name: field_name))
-          permission.rule = rule
+          attrs = {
+            tracker_id: tracker.id,
+            role_id: role.id,
+            old_status_id: old_status.id,
+            field_name: field_name
+          }
+          permission = WorkflowPermission.find_or_initialize_by(attrs)
+          permission.rule = (raw['rule'].presence || 'readonly').to_s
           begin
             permission.save!
           rescue ActiveRecord::RecordInvalid
-            permission.update_columns(field_name: field_name, rule: rule)
+            permission.update_columns(rule: permission.rule)
           end
         else
+          next unless tracker && role && old_status && new_status
+
+          attrs = {
+            tracker_id: tracker.id,
+            role_id: role.id,
+            old_status_id: old_status.id,
+            new_status_id: new_status.id
+          }
           transition = WorkflowTransition.find_or_initialize_by(attrs)
           transition.author = bool_attr(raw, 'author', false)
           transition.assignee = bool_attr(raw, 'assignee', false)
@@ -558,7 +674,10 @@ module ProjectMigrator
           cf = klass.new
           cf.name = name
           cf.field_format = hget(raw, 'field_format', 'format').presence || 'string'
-          cf.possible_values = Array(raw['possible_values']) if cf.respond_to?(:possible_values=)
+          if cf.respond_to?(:possible_values=)
+            desired_values = raw['possible_values'].nil? ? nil : Array(raw['possible_values'])
+            cf.write_attribute(:possible_values, desired_values)
+          end
           %w[regexp min_length max_length is_required is_for_all is_filter position searchable default_value].each do |attr|
             cf.send("#{attr}=", raw[attr]) if cf.respond_to?("#{attr}=") && raw.key?(attr)
           end
@@ -573,6 +692,14 @@ module ProjectMigrator
           @created_reference['custom_fields'] << cf.name
         end
         next unless cf
+
+        if raw.key?('possible_values') && cf.respond_to?(:possible_values=)
+          desired_values = raw['possible_values'].nil? ? nil : Array(raw['possible_values'])
+          if cf.read_attribute(:possible_values) != desired_values
+            cf.write_attribute(:possible_values, desired_values)
+            cf.save!
+          end
+        end
 
         map_source_id(@cf_by_source_id, raw['id'], cf)
         @cf_by_type_name["#{klass.name}:#{name.downcase}"] = cf
@@ -633,7 +760,7 @@ module ProjectMigrator
               mail: raw['mail'],
               language: raw['language'],
               status: raw['status'].presence&.to_i || User::STATUS_ACTIVE,
-              admin: false,
+              admin: bool_attr(raw, 'admin', false),
               mail_notification: raw['mail_notification'].presence || 'only_assigned'
             )
             user.password = password
@@ -656,6 +783,11 @@ module ProjectMigrator
           else
             next
           end
+        elsif bool_attr(raw, 'admin', false) && !user.admin?
+          # Keep source administrator privileges in sync for existing users
+          # without ever demoting target administrators.
+          user.update_column(:admin, true)
+          @stats['users_promoted'] += 1
         end
 
         map_source_id(@user_by_source_id, raw['id'], user)
@@ -846,23 +978,38 @@ module ProjectMigrator
         principal = resolve_principal(hget(raw, 'principal', 'user', 'assignee'))
         next unless project && principal
 
-        member = Member.find_or_initialize_by(project_id: project.id, user_id: principal.id)
-        member.created_on = parse_time(raw['created_on']) if raw['created_on'].present?
-        member.mail_notification = bool_attr(raw, 'mail_notification', true) if raw.key?('mail_notification')
-
-        role_names = Array(raw['roles']).presence || Array(raw['all_roles'])
+        # Only direct roles belong to this membership. Inherited roles are
+        # recreated by Redmine when the group / parent-project membership is
+        # inserted (MemberRole#add_role_to_group_users / add_role_to_subprojects).
+        # Older packages put all roles into 'roles'; new packages also carry
+        # 'direct_roles'.
+        role_names =
+          if raw.key?('direct_roles')
+            Array(raw['direct_roles'])
+          elsif raw.key?('roles')
+            Array(raw['roles'])
+          else
+            Array(raw['all_roles'])
+          end
         resolved_roles = role_names.filter_map { |role_name| resolve_role(role_name) }.uniq
         resolved_roles = resolved_roles.select { |role| role.builtin.to_i.zero? }
-        next if member.new_record? && resolved_roles.empty?
+        next if resolved_roles.empty?
+
+        member = Member.find_or_initialize_by(project_id: project.id, user_id: principal.id)
+        if raw['created_on'].present? && member.new_record?
+          member.created_on = parse_time(raw['created_on'])
+        end
+        member.mail_notification = bool_attr(raw, 'mail_notification', true) if raw.key?('mail_notification')
 
         if member.new_record?
-          resolved_roles.each { |role| member.roles << role unless member.roles.include?(role) }
-        end
-        member.save!
+          resolved_roles.each { |role| member.roles << role }
+          member.save!
+        else
+          member.save! if member.changed?
+          resolved_roles.each do |role|
+            next if MemberRole.where(member_id: member.id, role_id: role.id, inherited_from: nil).exists?
 
-        resolved_roles.each do |role|
-          MemberRole.find_or_create_by!(member_id: member.id, role_id: role.id) do |mr|
-            mr.inherited_from = nil
+            MemberRole.create!(member: member, role: role)
           end
         end
         @stats['members'] += 1
@@ -1258,9 +1405,89 @@ module ProjectMigrator
           import_issue!(raw, ignore_missing_parent: true)
         end
       end
+      rebuild_imported_issue_tree!
       import_pending_journals!
       restore_issue_attributes_after_import!
       rewrite_issue_references_after_import!
+      reset_imported_sequences! if @preserve_issue_ids
+    end
+
+    # Keep source issue/journal numbers when the target database has no row
+    # occupying that primary key yet. This makes issue URLs and the numbers
+    # shown in issue lists/Gantt views line up between source and target after
+    # a clean re-migration, while still falling back to a generated id on a
+    # non-empty target to avoid collisions.
+    def preserved_primary_key_for(klass, raw)
+      return nil unless @preserve_issue_ids
+
+      sid = raw['id'].to_s
+      return nil unless sid.match?(/\A\d+\z/)
+
+      value = sid.to_i
+      return nil if value <= 0 || klass.where(id: value).exists?
+
+      value
+    end
+
+    def reset_imported_sequences!
+      connection = ActiveRecord::Base.connection
+      %w[issues journals].each do |table|
+        begin
+          connection.reset_pk_sequence!(table) if connection.respond_to?(:reset_pk_sequence!)
+        rescue StandardError
+          nil
+        end
+      end
+    end
+
+    # Inserting through Issue#save! triggers Redmine callbacks that rewrite
+    # parent issues, add admin watchers and append child_id journals. Issues
+    # are therefore inserted directly and the nested set columns are rebuilt
+    # afterwards without callbacks.
+    def rebuild_imported_issue_tree!
+      issues = Issue.where(id: @issue_by_source_id.values.map(&:id).uniq).order(:id).to_a
+      return if issues.empty?
+
+      by_id = issues.index_by(&:id)
+      children = Hash.new { |h, k| h[k] = [] }
+      roots = []
+      issues.each do |issue|
+        if issue.parent_id.present? && by_id.key?(issue.parent_id)
+          children[issue.parent_id] << issue.id
+        else
+          roots << issue.id
+        end
+      end
+
+      sort_key = lambda do |issue_id|
+        @issue_tree_sort_keys[issue_id] || [Float::INFINITY, Float::INFINITY, 0, issue_id]
+      end
+      children.each_key { |parent_id| children[parent_id].sort_by!(&sort_key) }
+      roots.sort_by!(&sort_key)
+
+      visit = nil
+      visit = lambda do |issue_id, root_id, counter|
+        counter[0] += 1
+        lft = counter[0]
+        children[issue_id].each { |child_id| visit.call(child_id, root_id, counter) }
+        counter[0] += 1
+        rgt = counter[0]
+        Issue.where(id: issue_id).update_all(root_id: root_id, lft: lft, rgt: rgt)
+      end
+      roots.each do |root_id|
+        visit.call(root_id, root_id, [0])
+      end
+
+      # Refresh cached objects so later steps (attachments, journals, rewrite
+      # references) see the persisted rows with nested set values.
+      @issue_by_source_id.each_key do |key|
+        cached = @issue_by_source_id[key]
+        fresh = by_id[cached.id]
+        next unless fresh
+
+        fresh.reload
+        @issue_by_source_id[key] = fresh
+      end
     end
 
     # 子问题保存时 Redmine 会按 installation 的派生设置重算父问题的优先级/日期/完成率，
@@ -1336,57 +1563,66 @@ module ProjectMigrator
       parent_key = issue_parent_key(raw)
       parent_issue = parent_key.present? && !ignore_missing_parent ? @issue_by_source_id[parent_key] : nil
 
-      created_on = parse_time(raw['created_on'])
-      updated_on = parse_time(raw['updated_on'])
+      created_on = parse_time(raw['created_on']) || Time.now.utc
+      updated_on = parse_time(raw['updated_on']) || created_on
       closed_on = parse_time(raw['closed_on'])
 
-      issue = Issue.new
-      issue.project = project
-      issue.tracker = tracker
-      issue.status = status
-      issue.priority = priority
-      issue.subject = hget(raw, 'subject').to_s
-      issue.description = raw['description']
-      issue.author = author
-      issue.assigned_to = assigned if assigned
-      issue.category = category if category
-      issue.fixed_version = version if version
-      issue.parent = parent_issue if parent_issue
-      issue.start_date = parse_date(raw['start_date']) if raw['start_date'].present?
-      issue.due_date = parse_date(raw['due_date']) if raw['due_date'].present?
-      issue.done_ratio = raw['done_ratio'].to_i if raw.key?('done_ratio')
-      issue.estimated_hours = raw['estimated_hours'] if raw.key?('estimated_hours') && raw['estimated_hours'].present?
-      issue.is_private = bool_attr(raw, 'is_private', false)
-      issue.created_on = created_on if created_on
-      issue.updated_on = updated_on if updated_on
-      issue.closed_on = closed_on if closed_on
-
+      subject = hget(raw, 'subject').to_s
+      description = raw['description']
       if @rewrite_issue_refs
-        issue.subject = rewrite_refs(issue.subject)
-        issue.description = rewrite_refs(issue.description)
+        subject = rewrite_refs(subject)
+        description = rewrite_refs(description)
       end
 
-      set_issue_custom_values(issue, raw['custom_values'])
-      issue.save!
-      issue.update_columns(
-        created_on: created_on || issue.created_on,
-        updated_on: updated_on || issue.updated_on,
+      attrs = {
+        project_id: project.id,
+        tracker_id: tracker.id,
+        status_id: status.id,
+        priority_id: priority.id,
+        subject: subject,
+        description: description,
+        author_id: author.id,
+        assigned_to_id: assigned&.id,
+        category_id: category&.id,
+        fixed_version_id: version&.id,
+        parent_id: parent_issue&.id,
+        start_date: raw['start_date'].present? ? parse_date(raw['start_date']) : nil,
+        due_date: raw['due_date'].present? ? parse_date(raw['due_date']) : nil,
+        done_ratio: raw.key?('done_ratio') ? raw['done_ratio'].to_i : 0,
+        estimated_hours: raw['estimated_hours'].present? ? raw['estimated_hours'].to_f : nil,
+        is_private: bool_attr(raw, 'is_private', false),
+        created_on: created_on,
+        updated_on: updated_on,
         closed_on: closed_on,
         lock_version: raw['lock_version'].to_i
-      )
+      }
+      preserved_issue_id = preserved_primary_key_for(Issue, raw)
+      attrs[:id] = preserved_issue_id if preserved_issue_id
+      result = Issue.insert_all!([attrs], returning: %w[id])
+      issue_id = result.rows.first.first
+      issue = Issue.find(issue_id)
+
       (@issue_expected_attributes ||= {})[issue.id] = {
         priority_id: priority.id,
-        start_date: issue.start_date,
-        due_date: issue.due_date,
-        done_ratio: issue.done_ratio
-      }.tap do |attrs|
-        attrs[:estimated_hours] = issue.estimated_hours if raw.key?('estimated_hours')
-      end
+        start_date: attrs[:start_date],
+        due_date: attrs[:due_date],
+        done_ratio: attrs[:done_ratio],
+        lock_version: attrs[:lock_version]
+      }
+      @issue_expected_attributes[issue.id][:estimated_hours] = attrs[:estimated_hours] if raw.key?('estimated_hours')
       ensure_custom_values!(issue, raw['custom_values'])
 
       key = issue_source_key(raw)
       if key
         @issue_by_source_id[key] = issue
+        @issue_tree_sort_keys[issue.id] = [
+          raw['lft'].present? ? raw['lft'].to_i : 0,
+          raw['rgt'].present? ? raw['rgt'].to_i : 0,
+          key.to_i,
+          @stats['issues']
+        ]
+      else
+        @issue_tree_sort_keys[issue.id] = [0, 0, 0, @stats['issues']]
       end
 
       Array(raw['watchers']).each do |watcher_ref|
@@ -1416,9 +1652,10 @@ module ProjectMigrator
         next unless cf
 
         value = entry['value']
-        next if value.nil? || (value.respond_to?(:empty?) && value.empty?)
+        next if value.nil?
 
         values = value.is_a?(Array) ? value : [value]
+        next if values.empty?
         existing = record.custom_values.where(custom_field_id: cf.id).order(:id).to_a
         values.each_with_index do |v, idx|
           if existing[idx]
@@ -1436,21 +1673,30 @@ module ProjectMigrator
       return unless raw.is_a?(Hash)
 
       user = resolve_user(hget(raw, 'user', 'author')) || issue.author || @admin_user
-      updated_by = resolve_user(raw['updated_by']) || user
+      updated_by = resolve_user(raw['updated_by'])
       notes = raw['notes'].to_s
       notes = rewrite_refs(notes) if @rewrite_issue_refs && notes.present?
       created_on = parse_time(raw['created_on']) || Time.now.utc
       updated_on = parse_time(raw['updated_on']) || created_on
-      journal = Journal.new
-      journal.journalized = issue
-      journal.user = user
-      journal.updated_by = updated_by
-      journal.notes = notes
-      journal.private_notes = bool_attr(raw, 'private_notes', false)
-      journal.created_on = created_on
-      journal.updated_on = updated_on
-      journal.save!
+      # Journal#save! triggers Redmine's after-create notification callback,
+      # which would enqueue issue_edit emails for historical imported data.
+      # Insert the journal and its details directly so the migration stays
+      # silent and does not touch mail delivery.
+      journal_attrs = {
+        journalized_id: issue.id,
+        journalized_type: 'Issue',
+        user_id: user.id,
+        updated_by_id: updated_by&.id,
+        notes: notes,
+        private_notes: bool_attr(raw, 'private_notes', false),
+        created_on: created_on,
+        updated_on: updated_on
+      }
+      preserved_journal_id = preserved_primary_key_for(Journal, raw)
+      journal_attrs[:id] = preserved_journal_id if preserved_journal_id
+      journal_id = Journal.insert_all!([journal_attrs], returning: %w[id]).rows.first.first
 
+      detail_rows = []
       details = raw['details'].is_a?(Array) ? raw['details'] : []
       details.each do |detail_raw|
         next unless detail_raw.is_a?(Hash)
@@ -1458,14 +1704,15 @@ module ProjectMigrator
         prop_key = detail_raw['prop_key'].to_s
         old_value = map_journal_detail_value(prop_key, detail_raw['old_value'], project)
         new_value = map_journal_detail_value(prop_key, hget(detail_raw, 'new_value', 'value'), project)
-        detail = JournalDetail.new
-        detail.journal = journal
-        detail.property = detail_raw['property'].to_s
-        detail.prop_key = prop_key
-        detail.old_value = old_value
-        detail.value = new_value
-        detail.save!
+        detail_rows << {
+          journal_id: journal_id,
+          property: detail_raw['property'].to_s,
+          prop_key: prop_key,
+          old_value: old_value,
+          value: new_value
+        }
       end
+      JournalDetail.insert_all!(detail_rows) if detail_rows.any?
       @stats['journals'] += 1
     end
 
@@ -1538,31 +1785,70 @@ module ProjectMigrator
       list('queries').each do |raw|
         next unless raw.is_a?(Hash)
 
-        project = resolve_project(hget(raw, 'project', 'project_identifier'))
         name = hget(raw, 'name')
-        next unless project && name.present?
+        next if name.blank?
+
+        project = nil
+        if raw['project'].present? || raw['project_identifier'].present?
+          project = resolve_project(hget(raw, 'project', 'project_identifier'))
+          next unless project
+        end
 
         klass = query_class(raw['type'])
-        query = klass.find_or_initialize_by(project_id: project.id, name: name)
-        query.user = resolve_user(raw['user']) || @admin_user
+        query = klass.where(project_id: project&.id, name: name).first_or_initialize
+        source_user_id = raw['user_id']
+        if source_user_id.to_s == '0'
+          # Redmine's built-in global queries are stored with user_id == 0.
+          # They need a real user while passing validations, then the original
+          # owner id is restored directly.
+          query.user = @admin_user
+        else
+          query.user = resolve_user(raw['user']) || @admin_user
+        end
         query.visibility = raw['visibility'].presence&.to_i || Query::VISIBILITY_PRIVATE
         query.description = raw['description']
-        query.filters = raw['filters'] if raw.key?('filters')
+        query.filters = normalize_query_filters(raw['filters']) if raw.key?('filters')
         query.column_names = raw['column_names'] if raw.key?('column_names')
         query.sort_criteria = raw['sort_criteria'] if raw.key?('sort_criteria')
         query.group_by = raw['group_by'] if raw.key?('group_by')
-        query.options = raw['options'] if raw.key?('options') && raw['options'].is_a?(Hash)
+        query.options = normalize_query_options(raw['options']) if raw.key?('options') && raw['options'].is_a?(Hash)
         query.save!
+        query.update_column(:user_id, 0) if source_user_id.to_s == '0'
 
         roles = Array(raw['roles']).filter_map { |r| resolve_role(r) }
         if roles.any? && query.respond_to?(:roles=)
           query.roles = roles
         end
         map_source_id(@query_by_source_id, raw['id'], query)
-        @query_by_key[[project.id, name.downcase]] = query
+        @query_by_key[[project&.id, name.downcase]] = query
         @stats['queries'] += 1
       rescue ActiveRecord::RecordInvalid => e
         raise ProjectMigrator::Error, "导入查询 #{raw['name']} 失败：#{e.message}"
+      end
+    end
+
+    def normalize_query_filters(raw)
+      return raw unless raw.is_a?(Hash)
+
+      raw.each_with_object({}) do |(key, value), result|
+        result[key.to_s] = if value.is_a?(Hash)
+                             value.each_with_object({}) { |(k, v), inner| inner[k.to_sym] = v }
+                           else
+                             value
+                           end
+      end
+    end
+
+    def normalize_query_options(raw)
+      return raw unless raw.is_a?(Hash)
+
+      raw.each_with_object({}) do |(key, value), result|
+        sym = key.to_sym
+        result[sym] = if sym == :totalable_names && value.is_a?(Array)
+                        value.map { |v| v.is_a?(String) ? v.to_sym : v }
+                      else
+                        value
+                      end
       end
     end
 
@@ -1947,13 +2233,13 @@ module ProjectMigrator
       return if raw.blank?
 
       hash = custom_values_hash(raw, default_type: custom_field_default_type(record))
-      return if hash.empty?
-
-      begin
-        record.custom_field_values = hash
-        record.save! if record.persisted?
-      rescue StandardError
-        nil
+      if hash.any?
+        begin
+          record.custom_field_values = hash
+          record.save! if record.persisted?
+        rescue StandardError
+          nil
+        end
       end
       ensure_custom_values!(record, raw)
     end
@@ -2072,7 +2358,11 @@ module ProjectMigrator
         target = (source_id && @version_by_key[raw]) || resolve_version(project, raw)
         target ? target.id.to_s : raw
       when 'project_id'
-        target = (source_id && @project_by_source_id[raw]) || resolve_project(raw)
+        target = (source_id && @project_by_source_id[raw])
+        if target.nil? && source_id && (identifier = @source_project_index[raw])
+          target = Project.find_by(identifier: identifier)
+        end
+        target ||= resolve_project(raw) if source_id
         target ? target.id.to_s : raw
       when 'parent_id', 'root_id', 'child_id'
         target = (source_id && @issue_by_source_id[raw]) || @issue_by_source_id[raw]

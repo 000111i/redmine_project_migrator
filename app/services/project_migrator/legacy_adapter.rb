@@ -511,14 +511,20 @@ module ProjectMigrator
         next unless member.is_a?(Hash)
 
         principal_old_id = member['principal_old_id']
-        roles = array(member['roles']).filter_map { |key| role_name(key) }
-        direct_roles = array(member['direct_roles']).filter_map { |key| role_name(key) }
+        all_roles = array(member['roles']).filter_map { |key| role_name(key) }
+        direct_roles =
+          if member.key?('direct_roles')
+            array(member['direct_roles']).filter_map { |key| role_name(key) }
+          else
+            all_roles
+          end
         @output['members'] << {
           'project' => ident,
           'principal' => principal_ref(principal_old_id),
           'principal_type' => principal_type(principal_old_id),
-          'roles' => roles,
-          'all_roles' => (roles + direct_roles).uniq,
+          'roles' => direct_roles,
+          'direct_roles' => direct_roles,
+          'all_roles' => (all_roles + direct_roles).uniq,
           'created_on' => member['created_on'],
           'mail_notification' => member.key?('mail_notification') ? truthy(member['mail_notification']) : true
         }
