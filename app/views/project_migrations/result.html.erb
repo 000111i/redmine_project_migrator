@@ -1,0 +1,56 @@
+<h2><%= l(:label_project_migrator_result) %></h2>
+
+<% if @result.present? && @result['success'] %>
+  <div class="flash notice"><%= @result['message'].presence || l(:notice_project_migrator_imported) %></div>
+
+  <% projects = Array(@result['projects']) %>
+  <% if projects.any? %>
+    <div class="box">
+      <h3>已导入项目</h3>
+      <ul>
+        <% projects.each do |project| %>
+          <li><strong><%= project['name'] %></strong> (<%= project['identifier'] %>)</li>
+        <% end %>
+      </ul>
+    </div>
+  <% end %>
+
+  <% renamed = Array(@result['renamed_projects']) %>
+  <% if renamed.any? %>
+    <div class="box">
+      <h3>自动重命名的项目标识</h3>
+      <ul>
+        <% renamed.each do |item| %>
+          <li><%= item['from'] %> → <strong><%= item['to'] %></strong></li>
+        <% end %>
+      </ul>
+    </div>
+  <% end %>
+
+  <% stats = @result['stats'].is_a?(Hash) ? @result['stats'] : {} %>
+  <% if stats.any? %>
+    <div class="box">
+      <h3>导入统计</h3>
+      <table class="list">
+        <thead>
+        <tr>
+          <th>项目</th>
+          <th>数量</th>
+        </tr>
+        </thead>
+        <tbody>
+        <% stats.each do |key, value| %>
+          <tr>
+            <td><%= key %></td>
+            <td><%= value %></td>
+          </tr>
+        <% end %>
+        </tbody>
+      </table>
+    </div>
+  <% end %>
+<% else %>
+  <div class="flash error"><%= @result.present? ? @result['message'] : l(:error_project_migrator_invalid_package) %></div>
+<% end %>
+
+<p><%= link_to l(:label_project_migrator_back), '/project_migrations' %></p>

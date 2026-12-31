@@ -1,0 +1,14 @@
+<fieldset class="box">
+  <legend><%= l(:label_project_migrator_settings) %></legend>
+  <p>
+    <%= content_tag :label, l(:field_target_url) %>
+    <%= text_field_tag 'settings[target_url]', settings['target_url'], size: 60, placeholder: 'http://192.168.1.20:3000' %>
+    <em class="info"><%= l(:text_project_migrator_target_url_help) %></em>
+  </p>
+  <p>
+    <%= content_tag :label, l(:field_target_api_key) %>
+    <%= password_field_tag 'settings[target_api_key]', settings['target_api_key'], size: 60 %>
+    <em class="info"><%= l(:text_project_migrator_api_key_help) %></em>
+  </p>
+  <p class="info"><%= l(:text_project_migrator_settings_help) %></p>
+</fieldset>

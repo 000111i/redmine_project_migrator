@@ -1,0 +1,102 @@
+<h2><%= l(:label_project_migrator) %></h2>
+
+<p class="migrator-help"><%= l(:label_project_migrator_help) %></p>
+
+<% if flash[:error].present? %>
+  <div class="flash error"><%= flash[:error] %></div>
+<% end %>
+
+<div class="box migrator-box">
+  <h3><%= l(:label_project_migrator_source_project) %></h3>
+  <%= form_tag('/project_migrations/export', method: :post, id: 'project-migrator-export-form') do %>
+    <div class="migrator-field">
+      <label for="project_id"><%= l(:label_project_migrator_source_project) %></label>
+      <%= select_tag 'project_id',
+                     options_for_select(@projects.map { |p| ["#{p.name} (#{p.identifier})", p.id] }, params[:project_id]),
+                     include_blank: @projects.empty?,
+                     required: true %>
+    </div>
+
+    <div class="migrator-field">
+      <label><%= l(:label_project_migrator_include_subprojects) %></label>
+      <%= hidden_field_tag 'include_subprojects', '0' %>
+      <%= check_box_tag 'include_subprojects', '1', params[:include_subprojects].nil? || params[:include_subprojects].to_s != '0' %>
+    </div>
+
+    <div class="migrator-field">
+      <label><%= l(:label_project_migrator_include_wiki_docs) %></label>
+      <%= hidden_field_tag 'include_wiki_docs', '0' %>
+      <%= check_box_tag 'include_wiki_docs', '1', params[:include_wiki_docs].nil? || params[:include_wiki_docs].to_s != '0' %>
+    </div>
+
+    <h3><%= l(:label_project_migrator_target_url) %></h3>
+    <div class="migrator-field">
+      <label for="target_url"><%= l(:label_project_migrator_target_url) %></label>
+      <%= text_field_tag 'target_url', @default_target_url, size: 60, placeholder: 'http://192.168.1.20:3000' %>
+      <em class="info"><%= l(:text_project_migrator_target_url_help) %></em>
+    </div>
+    <div class="migrator-field">
+      <label for="target_api_key"><%= l(:label_project_migrator_target_api_key) %></label>
+      <%= password_field_tag 'target_api_key', @default_target_api_key, size: 60 %>
+      <em class="info"><%= l(:label_project_migrator_target_api_key) %></em>
+    </div>
+
+    <div class="migrator-actions">
+      <button type="submit" name="delivery" value="download" class="migrator-download">
+        <%= l(:label_project_migrator_download) %>
+      </button>
+      <button type="submit" name="delivery" value="push" class="migrator-push">
+        <%= l(:label_project_migrator_push) %>
+      </button>
+    </div>
+  <% end %>
+</div>
+
+<div class="box migrator-box">
+  <h3><%= l(:label_project_migrator_import) %></h3>
+  <%= form_tag('/project_migrations/import', method: :post, multipart: true, id: 'project-migrator-import-form') do %>
+    <div class="migrator-field">
+      <label for="package"><%= l(:label_project_migrator_import_file) %></label>
+      <%= file_field_tag 'package', accept: '.zip,application/zip', required: true %>
+    </div>
+
+    <div class="migrator-field">
+      <label for="identifier_conflict"><%= l(:label_project_migrator_identifier_conflict) %></label>
+      <%= select_tag 'identifier_conflict',
+                     options_for_select([[l(:label_project_migrator_conflict_rename), 'rename'],
+                                         [l(:label_project_migrator_conflict_fail), 'fail']],
+                                        params[:identifier_conflict].presence || 'rename') %>
+    </div>
+
+    <div class="migrator-field">
+      <label><%= l(:label_project_migrator_create_missing_users) %></label>
+      <%= hidden_field_tag 'create_missing_users', '0' %>
+      <%= check_box_tag 'create_missing_users', '1', params[:create_missing_users].nil? || params[:create_missing_users].to_s != '0' %>
+    </div>
+
+    <div class="migrator-field">
+      <label><%= l(:label_project_migrator_create_missing_config) %></label>
+      <%= hidden_field_tag 'create_missing_config', '0' %>
+      <%= check_box_tag 'create_missing_config', '1', params[:create_missing_config].nil? || params[:create_missing_config].to_s != '0' %>
+    </div>
+
+    <div class="migrator-field">
+      <label><%= l(:label_project_migrator_rewrite_issue_refs) %></label>
+      <%= hidden_field_tag 'rewrite_issue_refs', '0' %>
+      <%= check_box_tag 'rewrite_issue_refs', '1', params[:rewrite_issue_refs].to_s == '1' %>
+    </div>
+
+    <div class="migrator-actions">
+      <button type="submit"><%= l(:label_project_migrator_import) %></button>
+    </div>
+  <% end %>
+</div>
+
+<style>
+  .migrator-box { padding: 12px 16px; margin-bottom: 16px; }
+  .migrator-field { margin: 8px 0; }
+  .migrator-field label { display: inline-block; min-width: 220px; vertical-align: top; }
+  .migrator-field em.info { display: block; margin-left: 220px; color: #666; font-size: 0.9em; }
+  .migrator-actions { margin-top: 12px; }
+  .migrator-actions button { margin-right: 8px; }
+</style>
