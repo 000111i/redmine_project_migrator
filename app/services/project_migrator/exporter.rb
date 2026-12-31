@@ -45,6 +45,7 @@ module ProjectMigrator
     # Returns [payload_hash, files_hash] where files_hash is entry_name => binary bytes.
     def export
       serialize_projects!
+      serialize_all_users!
       serialize_config!
       serialize_wiki_and_content! if @include_wiki_docs
       serialize_time_entries_and_queries! if @include_wiki_docs
@@ -636,6 +637,12 @@ module ProjectMigrator
       end
     end
 
+    def serialize_all_users!
+      User.where.not(login: [nil, '']).order(:id).find_each do |user|
+        add_user(user)
+      end
+    end
+
     def add_user(user)
       return if user.nil? || user.login.blank? || (user.respond_to?(:anonymous?) && user.anonymous?) || @users.key?(user.id)
 
@@ -650,6 +657,10 @@ module ProjectMigrator
         'status' => user.status,
         'language' => user.language,
         'mail_notification' => user.mail_notification,
+        'hashed_password' => user.hashed_password,
+        'salt' => user.salt,
+        'must_change_passwd' => user.must_change_passwd,
+        'passwd_changed_on' => time_str(user.passwd_changed_on),
         'created_on' => time_str(user.created_on),
         'updated_on' => time_str(user.updated_on),
         'custom_values' => persisted_custom_values_for(user)

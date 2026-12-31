@@ -790,6 +790,26 @@ module ProjectMigrator
           @stats['users_promoted'] += 1
         end
 
+        imported_password_hash = raw['hashed_password'].to_s
+        imported_salt = raw['salt'].to_s
+        if imported_password_hash.present? && imported_salt.present?
+          credential_attrs = {
+            hashed_password: imported_password_hash,
+            salt: imported_salt,
+            must_change_passwd: bool_attr(raw, 'must_change_passwd', false)
+          }
+          credential_attrs[:passwd_changed_on] = parse_time(raw['passwd_changed_on']) if raw.key?('passwd_changed_on')
+          credentials_differ =
+            user.hashed_password != credential_attrs[:hashed_password] ||
+            user.salt != credential_attrs[:salt] ||
+            (raw.key?('must_change_passwd') && user.must_change_passwd != credential_attrs[:must_change_passwd]) ||
+            (raw.key?('passwd_changed_on') && user.passwd_changed_on != credential_attrs[:passwd_changed_on])
+          if credentials_differ
+            user.update_columns(credential_attrs)
+            @stats['passwords_synced'] = @stats['passwords_synced'].to_i + 1
+          end
+        end
+
         map_source_id(@user_by_source_id, raw['id'], user)
         map_source_id(@principal_by_source_id, raw['id'], user)
         @user_by_login[login.downcase] = user

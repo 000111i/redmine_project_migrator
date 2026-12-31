@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module RedmineProjectMigrator
-  VERSION = '1.1.2'
+  VERSION = '1.1.3'
   FORMAT_NAME = 'redmine-project-migration'
   FORMAT_VERSION = 1
 end
